@@ -1,16 +1,16 @@
-"""Demo sweep for the advisor: conv VAE, accumulate pool, N in {1, 2}, M/R in {10%, 50%}, 3 seeds.
+"""Demo sweep (IISEC 2027 paper): conv VAE, accumulate pool, N in {1, 2, 3}, M/R in {10%, 25%, 50%}, 5 seeds.
 
-Purpose: show the FORMAT of the thesis tables. 3 seeds and 3 generations are far too few
-for conclusions; numbers are illustrative only.
+Exploration script, not the thesis pipeline: no checkpoints, minimal provenance (source, gen per pool row).
 """
 import csv
-import time
 import statistics
+import time
 
-import torch
 import matplotlib.pyplot as plt
+import torch
+from torchvision.utils import save_image
 
-from lab.data import load_fmnist
+from lab.data import load_fmnist, preprocess
 from lab.judge.model import extract_features, load_judge
 from lab.metrics.core import evaluate
 from lab.paths import CHECKPOINT_DIR, PROJECT_ROOT
@@ -18,22 +18,24 @@ from lab.vae.model import BaseVAE
 from lab.vae.train import evaluate_nelbo, generate_uint8, train_vae
 
 ARCH = "conv"
-NS = (1, 2)
-MR_RATIOS = (0.10, 0.50)
-SEEDS = (0, 1, 2)
-N_GENS = 3  # generations after Gen0, so Gen0...Gen3 are trained and measured
+NS = (1, 2, 3)
+MR_RATIOS = (0.10, 0.25, 0.50)
+SEEDS = (0, 1, 2, 3, 4)
+N_GENS = 5  # generations after Gen0, so Gen0...Gen5 are trained and measured
 R = 60_000
 N_EVAL = 3000  # ecosystem output measured per generation, split evenly across the N models
 DEVICE = "cuda"
-EPOCHS = 50  # 2 for debugging slices, 10 for the dry run, 50 (frozen recipe) for the real demo
-OUT_DIR = PROJECT_ROOT / "explorations" / f"sweep_demo_ep{EPOCHS}"
+EPOCHS = 50  # 2 for debugging, 50 (frozen recipe) for the demo
+OUT_DIR = PROJECT_ROOT / "explorations" / f"sweep_demo_ep{EPOCHS}_n{len(NS)}_g{N_GENS}"
 PURPOSES = {"train": 0, "draw": 1, "generate": 2, "measure": 3}
 CSV_COLUMNS = ("gen", "syn_frac", "coverage", "precision", "density", "recall",
                "fid", "class_entropy", "test_nelbo", "seconds")
-COVERAGE_REAL = 0.9747  # A vs B, sanity baseline (step 2)
+GRID_SEED = 541
+GRID_SIZE = 64
+
+COVERAGE_REAL = 0.9747   # A vs B, sanity baseline (step 2)
 COVERAGE_NOISE = 0.0137  # A vs uniform noise, sanity scenario (step 2)
-LINE_COLORS = {1: "tab:blue", 2: "tab:orange"}  # N -> color
-LINE_STYLES = {1: "-", 2: "--"}  # mr_id -> line style
+LINE_COLORS = {1: "tab:blue", 2: "tab:orange", 3: "tab:purple"}  # N -> color
 
 
 def make_seed(seed: int, n: int, mr_id: int, gen: int, k: int, purpose: str) -> int:
@@ -47,6 +49,15 @@ def make_seed(seed: int, n: int, mr_id: int, gen: int, k: int, purpose: str) -> 
     """
     assert n < 10 and mr_id < 10 and k < 10 and gen < 100
     return seed * 1_000_000 + n * 100_000 + mr_id * 10_000 + gen * 100 + k * 10 + PURPOSES[purpose]
+
+
+def check_config() -> None:
+    """Fails fast, before any training, if some (N, M/R) combination cannot be split evenly."""
+    for n in NS:
+        assert N_EVAL % n == 0, f"N_EVAL = {N_EVAL} does not split across {n} models"
+        for ratio in MR_RATIOS:
+            m = round(ratio * R)
+            assert m % n == 0, f"M = {m} (M/R = {ratio}) does not split across {n} models"
 
 
 def measure(models: list[BaseVAE], judge, feat_a: torch.Tensor,
@@ -72,6 +83,15 @@ def measure(models: list[BaseVAE], judge, feat_a: torch.Tensor,
     return evals
 
 
+def save_grid(models: list[BaseVAE], path, seed: int = GRID_SEED) -> None:
+    """Saves a grid of ecosystem samples (GRID_SIZE // N per model) as PNG, for the paper figure."""
+    g = torch.Generator(device=DEVICE).manual_seed(seed)
+    per_model = GRID_SIZE // len(models)
+    x = torch.cat([generate_uint8(m, per_model, g) for m in models])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_image(preprocess(x), path, nrow=8)
+
+
 def new_pool(x_real: torch.Tensor) -> dict[str, torch.Tensor]:
     """Pool with only real data. All three tensors live on x_real's device and share length P.
 
@@ -95,7 +115,7 @@ def next_generation(pool: dict[str, torch.Tensor], prev_models: list[BaseVAE], x
                     n: int, mr_id: int, gen: int) -> tuple[list[BaseVAE], float]:
     """One accumulate step: Gen (gen - 1) models write to the pool, then n fresh Gen gen models read from it.
 
-    x_seed is the run seed (0, 1, 2). Returns the new models and the mean synthetic fraction
+    x_seed is the run seed. Returns the new models and the mean synthetic fraction
     of their training draws.
     """
     assert mr_id >= 1, "mr_id 0 is reserved for Gen0; MR_RATIOS[-1] would silently pick the last ratio"
@@ -103,14 +123,14 @@ def next_generation(pool: dict[str, torch.Tensor], prev_models: list[BaseVAE], x
     m = round(MR_RATIOS[mr_id - 1] * R)
     assert m % n == 0, f"M = {m} must split evenly across {n} models"
 
-    # Populate the pool with previous models
+    # Previous models write to the pool
     for k, prev in enumerate(prev_models):
         g_seed = make_seed(x_seed, n, mr_id, gen, k, "generate")
         g = torch.Generator(device=DEVICE).manual_seed(g_seed)
         x_new = generate_uint8(prev, m // n, g)
         add_to_pool(pool, x_new, k, gen - 1)
 
-    # Train new models
+    # New models read from the pool and train
     total_syn_frac = 0.0
     new_models = []
     for k in range(n):
@@ -134,10 +154,14 @@ def train_gen0(x_train: torch.Tensor, seed: int, n: int) -> list[BaseVAE]:
     return vaes
 
 
+def mr_pct(mr_id: int) -> int:
+    """M/R level in percent for mr_id (1-based)."""
+    return round(MR_RATIOS[mr_id - 1] * 100)
+
+
 def csv_path(seed: int, n: int, mr_id: int):
     """OUT_DIR / "runs" / "n2_mr50_seed0.csv" style path for one configuration."""
-    pct = round(MR_RATIOS[mr_id - 1] * 100)
-    return OUT_DIR / "runs" / f"n{n}_mr{pct}_seed{seed}.csv"
+    return OUT_DIR / "runs" / f"n{n}_mr{mr_pct(mr_id)}_seed{seed}.csv"
 
 
 def write_csv(path, rows: list[dict]) -> None:
@@ -155,27 +179,31 @@ def timer() -> float:
     return time.perf_counter()
 
 
+def log_row(seed: int, n: int, mr_id: int, row: dict) -> None:
+    print(f"seed: {seed}, n: {n}, mr: {mr_pct(mr_id)}, gen: {row['gen']}, coverage: {row['coverage']:.4f}, "
+          f"syn_frac: {row['syn_frac']:.4f}, seconds: {row['seconds']:.2f}", flush=True)
+
+
 def run_config(data, judge, feat_a, seed: int, n: int, mr_id: int,
                gen0_models: list[BaseVAE], gen0_row: dict) -> list[dict]:
     """Runs Gen1..Gen N_GENS of one (seed, n, M/R) configuration on a fresh pool. Returns all rows incl. Gen0."""
     pool = new_pool(data["x_train"])
     models = gen0_models
-    rows = [gen0_row]
-    pct = round(MR_RATIOS[mr_id - 1] * 100)
+    rows = [dict(gen0_row)]
 
     for gen in range(1, N_GENS + 1):
         start = timer()
-
         models, syn = next_generation(pool, models, seed, n, mr_id, gen)
 
         g_seed = make_seed(seed, n, mr_id, gen, 0, "measure")
         g = torch.Generator(device=DEVICE).manual_seed(g_seed)
         row = measure(models, judge, feat_a, data["x_test"], g)
         row.update(gen=gen, syn_frac=syn, seconds=timer() - start)
-        print(
-            f"seed: {seed}, n: {n}, mr: {pct}, gen: {row['gen']}, coverage: {row['coverage']:.4f}, "
-            f"syn_frac: {row['syn_frac']:.4f}, seconds: {row['seconds']:.2f}")
+        log_row(seed, n, mr_id, row)
         rows.append(row)
+
+        if seed == SEEDS[0] and gen == N_GENS:
+            save_grid(models, OUT_DIR / "grids" / f"n{n}_mr{mr_pct(mr_id)}_gen{gen}.png")
     return rows
 
 
@@ -189,59 +217,66 @@ def load_csv(path) -> list[dict[str, float]]:
 def cell(values: list[float], decimals: int = 1, signed: bool = True) -> str:
     """Formats per-seed values as 'mean ± std' (sample std, n - 1); signed adds an explicit +/- for changes."""
     sign = "+" if signed else ""
-    return f"{statistics.mean(values):{sign}.{decimals}f} ± {statistics.stdev(values):.{decimals}f}"
+    std = statistics.stdev(values) if len(values) > 1 else float("nan")
+    return f"{statistics.mean(values):{sign}.{decimals}f} ± {std:.{decimals}f}"
 
 
-def draw_curves(ax, runs: dict, pcts: list[int]) -> None:
-    """Mean Coverage per generation for every (N, M/R), with a shaded mean ± std band over seeds.
+def available_seeds() -> list[int]:
+    """Seeds whose CSVs exist for every (N, M/R), so a partially finished sweep still gives complete tables."""
+    return [s for s in SEEDS
+            if all(csv_path(s, n, mr_id).exists() for n in NS for mr_id in range(1, len(MR_RATIOS) + 1))]
 
-    runs maps (n, mr_id) -> list of per-seed row lists; pcts are the M/R levels in percent.
-    """
+
+def draw_curves(ax, runs: dict, mr_id: int) -> None:
+    """Mean Coverage per generation for every N at one M/R level, with a shaded mean ± std band over seeds."""
     gens = list(range(N_GENS + 1))
-    for (n, mr_id), seed_rows in runs.items():
-        cov = [[r["coverage"] for r in rows] for rows in seed_rows]  # (seeds, gens)
+    for n in NS:
+        cov = [[r["coverage"] for r in rows] for rows in runs[(n, mr_id)]]  # (seeds, gens)
         per_gen = list(zip(*cov))  # (gens, seeds)
         mean = [statistics.mean(v) for v in per_gen]
-        std = [statistics.stdev(v) for v in per_gen]
-        ax.plot(gens, mean, color=LINE_COLORS[n], linestyle=LINE_STYLES[mr_id], marker="o",
-                label=f"N={n}, M/R={pcts[mr_id - 1]}%")
+        std = [statistics.stdev(v) if len(v) > 1 else 0.0 for v in per_gen]
+        ax.plot(gens, mean, color=LINE_COLORS[n], marker="o", markersize=4, label=f"N={n}")
         ax.fill_between(gens, [m - s for m, s in zip(mean, std)], [m + s for m, s in zip(mean, std)],
                         color=LINE_COLORS[n], alpha=0.15)
     ax.set_xticks(gens)
-    ax.set_xlabel("generation")
-    ax.set_ylabel("Coverage (k = 5, vs reference A)")
 
 
 def summarize() -> None:
-    """Builds the advisor tables (markdown) and the Coverage plots from all CSVs in OUT_DIR / "runs"."""
-    runs = {}  # (n, mr_id) -> list of per-seed row lists
-    for n in NS:
-        for mr_id in range(1, len(MR_RATIOS) + 1):
-            runs[(n, mr_id)] = [load_csv(csv_path(s, n, mr_id)) for s in SEEDS]
-    pcts = [round(r * 100) for r in MR_RATIOS]
+    """Builds the tables (markdown) and Coverage plots from the CSVs of every fully finished seed."""
+    seeds = available_seeds()
+    if not seeds:
+        print("[SUMMARY] no seed is complete yet")
+        return
+    mr_ids = list(range(1, len(MR_RATIOS) + 1))
+    runs = {(n, mr_id): [load_csv(csv_path(s, n, mr_id)) for s in seeds] for n in NS for mr_id in mr_ids}
+    pcts = [mr_pct(mr_id) for mr_id in mr_ids]
 
     # Tables: title -> (per-seed value function, decimals, signed)
     baselines = f"real A vs B: {COVERAGE_REAL}, noise: {COVERAGE_NOISE}"
     tables = {
         f"Coverage at Gen0 ({baselines})":
             (lambda rows: rows[0]["coverage"], 3, False),
-        "Relative Coverage change, Gen0 -> Gen3 (%)":
+        f"Relative Coverage change, Gen0 -> Gen{N_GENS} (%)":
             (lambda rows: 100 * (rows[-1]["coverage"] - rows[0]["coverage"]) / rows[0]["coverage"], 1, True),
-        f"Coverage at Gen3 ({baselines})":
+        f"Coverage at Gen{N_GENS} ({baselines})":
             (lambda rows: rows[-1]["coverage"], 3, False),
-        "Test NELBO change, Gen3 - Gen0 (nats)":
+        f"Test NELBO change, Gen{N_GENS} - Gen0 (nats)":
             (lambda rows: rows[-1]["test_nelbo"] - rows[0]["test_nelbo"], 1, True),
+        f"FID at Gen{N_GENS} (judge features)":
+            (lambda rows: rows[-1]["fid"], 1, False),
+        f"Class entropy at Gen{N_GENS} (max ln 10 = 2.303)":
+            (lambda rows: rows[-1]["class_entropy"], 3, False),
     }
 
-    lines = [f"Demo, {len(SEEDS)} seeds, {EPOCHS} epochs, mean ± std (sample std). Format only, not results.", ""]
+    lines = [f"Seeds {seeds} ({len(seeds)} of {len(SEEDS)} complete), {EPOCHS} epochs, "
+             f"mean ± std (sample std).", ""]
     for title, (fn, dec, signed) in tables.items():
         lines.append(f"### {title}")
         lines.append("")
         lines.append("| N \\ M/R | " + " | ".join(f"{p}%" for p in pcts) + " |")
         lines.append("|---" * (len(pcts) + 1) + "|")
         for n in NS:
-            cells = [cell([fn(rows) for rows in runs[(n, mr_id)]], dec, signed)
-                     for mr_id in range(1, len(MR_RATIOS) + 1)]
+            cells = [cell([fn(rows) for rows in runs[(n, mr_id)]], dec, signed) for mr_id in mr_ids]
             lines.append(f"| {n} | " + " | ".join(cells) + " |")
         lines.append("")
 
@@ -249,27 +284,33 @@ def summarize() -> None:
     (OUT_DIR / "summary.md").write_text(text + "\n", encoding="utf-8")
     print(text)
 
-    # Plots: full scale with baselines (honest position) next to a zoom (dynamics across generations)
-    fig, (ax_full, ax_zoom) = plt.subplots(1, 2, figsize=(11, 4))
+    # Plots: one column per M/R. Top row full scale with baselines, bottom row zoomed (shared y per row).
+    fig, axes = plt.subplots(2, len(mr_ids), figsize=(4 * len(mr_ids), 7), sharey="row", squeeze=False)
+    for col, mr_id in enumerate(mr_ids):
+        ax_full, ax_zoom = axes[0][col], axes[1][col]
 
-    draw_curves(ax_full, runs, pcts)
-    ax_full.axhline(COVERAGE_REAL, color="tab:green", linestyle=":", label=f"real A vs B ({COVERAGE_REAL})")
-    ax_full.axhline(COVERAGE_NOISE, color="tab:red", linestyle=":", label=f"noise ({COVERAGE_NOISE})")
-    ax_full.set_ylim(0, 1)
-    ax_full.set_title("Full scale, with real and noise baselines")
-    ax_full.legend(fontsize=8, loc="upper right", bbox_to_anchor=(1.0, 0.94))
+        draw_curves(ax_full, runs, mr_id)
+        ax_full.axhline(COVERAGE_REAL, color="tab:green", linestyle=":", label=f"real A vs B ({COVERAGE_REAL})")
+        ax_full.axhline(COVERAGE_NOISE, color="tab:red", linestyle=":", label=f"noise ({COVERAGE_NOISE})")
+        ax_full.set_ylim(0, 1)
+        ax_full.set_title(f"M/R = {pcts[col]}%, full scale")
 
-    draw_curves(ax_zoom, runs, pcts)
-    ax_zoom.set_title("Zoomed (y axis does not start at 0)")
-    ax_zoom.legend(fontsize=8)
+        draw_curves(ax_zoom, runs, mr_id)
+        ax_zoom.set_title(f"M/R = {pcts[col]}%, zoomed")
+        ax_zoom.set_xlabel("generation")
 
-    fig.suptitle(f"Demo: conv VAE, accumulate, {len(SEEDS)} seeds, {EPOCHS} epochs")
+    axes[0][0].set_ylabel("Coverage (k = 5, vs reference A)")
+    axes[1][0].set_ylabel("Coverage (zoomed, y not from 0)")
+    axes[0][-1].legend(fontsize=8, loc="upper right", bbox_to_anchor=(1.0, 0.94))
+    fig.suptitle(f"Conv VAE, accumulate pool, {len(seeds)} seeds, {EPOCHS} epochs, mean ± std")
     fig.tight_layout()
-    fig.savefig(OUT_DIR / "coverage_curves.png", dpi=150)
+    fig.savefig(OUT_DIR / "coverage_curves.png", dpi=200)
+    fig.savefig(OUT_DIR / "coverage_curves.pdf")  # vector version for the paper
     plt.close(fig)
 
 
 def main():
+    check_config()
     data = load_fmnist(device=DEVICE)
     judge = load_judge(CHECKPOINT_DIR / "judge_fmnist.pt", device=DEVICE)
     feat_a = torch.load(CHECKPOINT_DIR / "reference_fmnist.pt")["feat_a"]
@@ -278,26 +319,26 @@ def main():
         for n in NS:
             paths = {mr_id: csv_path(seed, n, mr_id) for mr_id in range(1, len(MR_RATIOS) + 1)}
             if all(p.exists() for p in paths.values()):
-                print(f"[SKIPPED] seed {seed}, n {n}: all {len(paths)} CSVs exist")
+                print(f"[SKIPPED] seed {seed}, n {n}: all {len(paths)} CSVs exist", flush=True)
                 continue
+
             start = timer()
             gen0_models = train_gen0(data["x_train"], seed, n)
             g_seed = make_seed(seed, n, 0, 0, 0, "measure")
             g = torch.Generator(device=DEVICE).manual_seed(g_seed)
             gen0_row = measure(gen0_models, judge, feat_a, data["x_test"], g)
             gen0_row.update(gen=0, syn_frac=0.0, seconds=timer() - start)
+            if seed == SEEDS[0]:
+                save_grid(gen0_models, OUT_DIR / "grids" / f"n{n}_gen0.png")
 
             for mr_id in range(1, len(MR_RATIOS) + 1):
                 if paths[mr_id].exists():
                     continue
-
-                pct = round(MR_RATIOS[mr_id - 1] * 100)
-                print(f"seed: {seed}, n: {n}, mr: {pct}, gen: 0, coverage: {gen0_row['coverage']:.4f}, "
-                      f"syn_frac: {gen0_row['syn_frac']:.4f}, seconds: {gen0_row['seconds']:.2f}")
-
+                log_row(seed, n, mr_id, gen0_row)
                 rows = run_config(data, judge, feat_a, seed, n, mr_id, gen0_models, gen0_row)
                 write_csv(paths[mr_id], rows)
-    summarize()
+
+        summarize()  # refreshed after every seed, so a partial sweep always has up-to-date tables
 
 
 if __name__ == "__main__":
