@@ -526,3 +526,11 @@ def test_draw_rejects_float_gen(pool):
     """int(1.9) would silently become gen 1; operator.index refuses floats."""
     with pytest.raises(TypeError):
         pool.draw(gen=1.0, reader=0, n=6, generator=torch.Generator(device=pool.device).manual_seed(0))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_pool_accepts_index_less_cuda_generator():
+    """torch.Generator(device="cuda") reports "cuda", tensors report "cuda:0": same GPU."""
+    pool = Pool(torch.zeros((4, 1, 1), dtype=torch.uint8, device="cuda"))
+    assert pool.sample(4, torch.Generator(device="cuda").manual_seed(0)).shape == (4,)
+    assert pool.draw(0, 0, 4, torch.Generator(device="cuda").manual_seed(0)).shape == (4,)

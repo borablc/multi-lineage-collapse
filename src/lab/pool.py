@@ -61,7 +61,7 @@ class Pool:
         assert x_new.dtype == torch.uint8, f"expected uint8, got {x_new.dtype}"
         assert x_new.shape[1:] == self._x.shape[1:], \
             f"expected images of shape {self._x.shape[1:]}, got {x_new.shape[1:]}"
-        assert x_new.device == self.device, f"expected device of images {self.device}, got {x_new.device}"
+        assert _same_device(x_new.device, self.device), f"expected device of images {self.device}, got {x_new.device}"
         source, gen = operator.index(source), operator.index(gen)
         assert source >= 0, f"expected source >= 0, got {source}"
         assert gen >= 0, f"expected gen >= 0, got {gen}"
@@ -80,7 +80,8 @@ class Pool:
         assert n > 0, f"n must be > 0, got {n}"
         assert len(self) >= n, f"n must be smaller than or equal to pool's size. got {n}, pool's size: {len(self)}"
         assert generator is not None, f"generator cannot be None"
-        assert generator.device == self.device, f"expected device of generator {self.device}, got {generator.device}"
+        assert _same_device(generator.device, self.device), \
+            f"expected device of generator {self.device}, got {generator.device}"
 
         return torch.randperm(len(self), generator=generator, device=self.device)[:n]
 
@@ -255,3 +256,14 @@ def load_provenance(path: Path | str) -> dict:
     _validate_payload(payload)
 
     return payload
+
+
+def _same_device(a: torch.device, b: torch.device) -> bool:
+    """True if a and b are the same device; a CUDA device without an index means the current GPU."""
+    a, b = torch.device(a), torch.device(b)
+    if a.type != b.type:
+        return False
+    if a.type != "cuda":
+        return True
+    current = torch.cuda.current_device()
+    return (a.index if a.index is not None else current) == (b.index if b.index is not None else current)
