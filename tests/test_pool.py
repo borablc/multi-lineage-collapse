@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from lab.pool import Pool
+from lab.pool import Pool, load_provenance
 
 DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="needs CUDA"))]
@@ -73,6 +73,21 @@ def test_pool_synthetic(pool):
 def test_pool_new_synthetic(pool, gen: int, expected: torch.Tensor):
     out = pool.new_synthetic(gen)
     assert torch.equal(out.cpu(), expected)
+
+
+def test_pool_new_synthetic_raises_error_if_float(pool):
+    with pytest.raises(TypeError):
+        pool.new_synthetic(1.0)
+
+
+def test_pool_add_raises_error_if_gen_float(pool):
+    with pytest.raises(TypeError):
+        pool.add(torch.full((2, 4, 3), 10, dtype=torch.uint8, device=pool.device), source=2, gen=1.0)
+
+
+def test_pool_add_raises_error_if_source_float(pool):
+    with pytest.raises(TypeError):
+        pool.add(torch.full((2, 4, 3), 10, dtype=torch.uint8, device=pool.device), source=2.0, gen=1)
 
 
 def test_pool_sample_subset(pool):
@@ -330,3 +345,184 @@ def test_pool_full_draw_syn_frac_is_exact(device, t):
     idx = pool.sample(len(pool), generator=g)
 
     assert pool.synthetic_fraction(idx) == pytest.approx(expected_syn_frac(t), rel=1e-6)
+
+
+@pytest.fixture
+def x_real(device):
+    """The same real images the pool fixture starts from: 4 zero images of 4x3."""
+    return torch.zeros((4, 4, 3), dtype=torch.uint8, device=device)
+
+
+@pytest.fixture
+def drawn_pool(pool):
+    """The toy pool plus two logged draws, (gen 1, reader 0) and (gen 1, reader 1)."""
+    pool.draw(gen=1, reader=0, n=6, generator=torch.Generator(device=pool.device).manual_seed(0))
+    pool.draw(gen=1, reader=1, n=4, generator=torch.Generator(device=pool.device).manual_seed(1))
+    return pool
+
+
+@pytest.fixture
+def pool_path(tmp_path):
+    return tmp_path / "pool.pt"
+
+
+def raw_payload(path, map_location=None) -> dict:
+    """The saved dict exactly as torch.load returns it, without Pool's validation."""
+    return torch.load(path, map_location=map_location, weights_only=True)
+
+
+def test_save_load_round_trip(drawn_pool, x_real, pool_path):
+    drawn_pool.save(pool_path, images=True)
+    loaded = Pool.load(pool_path, x_real)
+
+    assert len(loaded) == 11
+    assert loaded.device == x_real.device
+    assert torch.equal(loaded.x, drawn_pool.x)
+    assert torch.equal(loaded.source, drawn_pool.source)
+    assert torch.equal(loaded.gen, drawn_pool.gen)
+    for key in [(1, 0), (1, 1)]:
+        drawn = loaded.drawn(*key)
+        assert torch.equal(drawn, drawn_pool.drawn(*key))
+        assert drawn.dtype == torch.int32
+        assert drawn.device == torch.device("cpu")
+
+
+def test_saved_tensors_are_on_cpu(drawn_pool, pool_path):
+    drawn_pool.save(pool_path, images=True)
+    payload = raw_payload(pool_path)  # no map_location: tensors come back on the device they were saved from
+
+    tensors = [payload["source"], payload["gen"], payload["x_synthetic"], *payload["drawn"].values()]
+    assert all(t.device == torch.device("cpu") for t in tensors)
+
+
+def test_saved_file_has_no_real_images(drawn_pool, pool_path):
+    drawn_pool.save(pool_path, images=True)
+    payload = raw_payload(pool_path, "cpu")
+
+    assert payload["n_real"] == 4
+    assert payload["x_synthetic"].shape == (7, 4, 3)
+    assert torch.all(payload["x_synthetic"] != 0)  # real images are all 0, synthetic ones 10 / 20 / 30
+
+
+def test_saved_synthetic_images_are_not_a_view(drawn_pool, pool_path):
+    """torch.save writes a view's whole storage; without clone() the real rows would leak into the file."""
+    drawn_pool.save(pool_path, images=True)
+    x_syn = raw_payload(pool_path, "cpu")["x_synthetic"]
+
+    assert x_syn.untyped_storage().nbytes() == x_syn.numel()  # uint8: one byte per value, 7 * 4 * 3 = 84
+
+
+def test_loaded_pool_can_continue(drawn_pool, x_real, pool_path):
+    drawn_pool.save(pool_path, images=True)
+    loaded = Pool.load(pool_path, x_real)
+
+    loaded.add(torch.full((2, 4, 3), 40, dtype=torch.uint8, device=loaded.device), source=0, gen=2)
+    assert len(loaded) == 13
+
+    idx = loaded.draw(gen=2, reader=0, n=5, generator=torch.Generator(device=loaded.device).manual_seed(2))
+    assert idx.shape == (5,)
+
+    with pytest.raises(AssertionError, match="already drew"):
+        loaded.draw(gen=1, reader=0, n=5, generator=torch.Generator(device=loaded.device).manual_seed(3))
+
+
+def test_provenance_only_file(drawn_pool, pool_path):
+    drawn_pool.save(pool_path, images=False)
+    payload = load_provenance(pool_path)
+
+    assert payload["x_synthetic"] is None
+    assert torch.equal(payload["source"], drawn_pool.source.cpu())
+    assert torch.equal(payload["gen"], drawn_pool.gen.cpu())
+    assert set(payload["drawn"]) == {(1, 0), (1, 1)}
+
+
+def test_load_without_images_raises(drawn_pool, x_real, pool_path):
+    drawn_pool.save(pool_path, images=False)
+
+    with pytest.raises(AssertionError, match="images=False"):
+        Pool.load(pool_path, x_real)
+
+
+def _too_many_real(device):
+    return torch.zeros((5, 4, 3), dtype=torch.uint8, device=device)
+
+
+def _wrong_image_shape(device):
+    return torch.zeros((4, 4, 4), dtype=torch.uint8, device=device)
+
+
+def _one_pixel_changed(device):
+    x = torch.zeros((4, 4, 3), dtype=torch.uint8, device=device)
+    x[0, 0, 0] = 1
+    return x
+
+
+@pytest.mark.parametrize("make_x_real, match", [
+    (_too_many_real, "x_real has"),
+    (_wrong_image_shape, "images are"),
+    (_one_pixel_changed, "sha256"),
+], ids=["length", "image_shape", "content"])
+def test_load_rejects_wrong_x_real(drawn_pool, pool_path, device, make_x_real, match):
+    drawn_pool.save(pool_path, images=True)
+
+    with pytest.raises(AssertionError, match=match):
+        Pool.load(pool_path, make_x_real(device))
+
+
+def test_load_missing_file_raises(x_real, tmp_path):
+    with pytest.raises(AssertionError, match="does not exist"):
+        Pool.load(tmp_path / "missing.pt", x_real)
+
+
+def test_save_leaves_no_tmp_file_and_overwrites(drawn_pool, pool_path, tmp_path):
+    drawn_pool.save(pool_path, images=True)
+    drawn_pool.save(pool_path, images=True)  # replace() must be able to overwrite an existing file
+
+    assert list(tmp_path.iterdir()) == [pool_path]
+
+
+def _tag_real_row(payload):
+    payload["source"][0] = 0
+
+
+def _draw_out_of_range(payload):
+    payload["drawn"][(1, 0)][0] = 11  # pool has 11 rows, so 11 is one past the end
+
+
+def _unknown_version(payload):
+    payload["version"] = 2
+
+
+def _drop_one_image(payload):
+    payload["x_synthetic"] = payload["x_synthetic"][:-1]
+
+
+@pytest.mark.parametrize("corrupt, match", [
+    (_tag_real_row, "real"),
+    (_draw_out_of_range, "outside"),
+    (_unknown_version, "version"),
+    (_drop_one_image, "!= rows"),
+], ids=["real_row_tagged", "draw_out_of_range", "unknown_version", "missing_image"])
+def test_load_provenance_rejects_corrupted_file(drawn_pool, pool_path, corrupt, match):
+    drawn_pool.save(pool_path, images=True)
+    payload = raw_payload(pool_path, "cpu")
+    corrupt(payload)
+    torch.save(payload, pool_path)
+
+    with pytest.raises(AssertionError, match=match):
+        load_provenance(pool_path)
+
+
+def test_tensor_gen_becomes_int_key(pool, pool_path):
+    pool.draw(gen=torch.tensor(1), reader=0, n=6, generator=torch.Generator(device=pool.device).manual_seed(0))
+    pool.save(pool_path)
+    drawn = load_provenance(pool_path)["drawn"]
+
+    assert (1, 0) in drawn
+    assert all(type(v) is int for key in drawn for v in key)
+
+
+def test_draw_rejects_float_gen(pool):
+    """int(1.9) would silently become gen 1; operator.index refuses floats."""
+    with pytest.raises(TypeError):
+        pool.draw(gen=1.0, reader=0, n=6, generator=torch.Generator(device=pool.device).manual_seed(0))
