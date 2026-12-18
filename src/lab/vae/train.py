@@ -84,14 +84,15 @@ def generate_uint8(model: BaseVAE, n: int, generator: torch.Generator,
     return torch.cat(out)
 
 
-def train_vae(x_uint8: torch.Tensor, arch: str, seed: int, epochs: int = EPOCHS) -> BaseVAE:
+def train_vae(x_uint8: torch.Tensor, arch: str, seed: int, epochs: int = EPOCHS,
+              hidden_dim=None, latent_dim=None) -> BaseVAE:
     """Fresh VAE trained with the official recipe (Adam, cosine, bf16 forward) on x_uint8.
 
     x_uint8: (N, 28, 28) on the training device. Quiet (no per-epoch printing).
     Returns the model in eval mode.
     """
     set_seed(seed)
-    model = build_vae(arch).to(x_uint8.device)
+    model = build_vae(arch, hidden_dim, latent_dim).to(x_uint8.device)
     optimizer = torch.optim.Adam(model.parameters(), lr=LR)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 

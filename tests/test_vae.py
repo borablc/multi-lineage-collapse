@@ -383,3 +383,17 @@ def test_train_vae_same_seed_same_model(arch: str):
     assert not model_a.training, f"{model_a.training}"
     assert not model_b.training, f"{model_b.training}"
     assert all(torch.equal(p, q) for p, q in zip(model_a.parameters(), model_b.parameters()))
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="train_one_epoch uses CUDA autocast")
+@pytest.mark.parametrize("arch, hidden, latent", [
+    ("mlp", 200, 8),
+    ("conv", 128, 8)])
+def test_train_vae_same_seed_same_model_alternatives(arch: str, latent: int, hidden: int):
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    x = torch.randint(0, 256, (256, 28, 28), dtype=torch.uint8, device="cuda", generator=generator)
+    model_a = train_vae(x, arch=arch, seed=0, epochs=1, latent_dim=latent, hidden_dim=hidden)
+    model_b = train_vae(x, arch=arch, seed=0, epochs=1, latent_dim=latent, hidden_dim=hidden)
+
+    assert not model_a.training, f"{model_a.training}"
+    assert not model_b.training, f"{model_b.training}"
+    assert all(torch.equal(p, q) for p, q in zip(model_a.parameters(), model_b.parameters()))
