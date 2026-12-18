@@ -181,12 +181,52 @@ def test_vae_shapes_actual(arch: str):
     assert nelbo_val.shape == (3,), f"{nelbo_val.shape} is not (3,)"
 
 
+@pytest.mark.parametrize("arch, hidden, latent", [
+    ("mlp", 200, 8),
+    ("conv", 128, 8)])
+def test_vae_alternatives(arch: str, hidden: int, latent: int):
+    model = build_vae(arch, hidden, latent)
+    assert model.latent_dim == latent, f"{model.latent_dim} != {latent}"
+    assert model.hidden_dim == hidden, f"{model.hidden_dim} != {hidden}"
+
+
+def test_vae_alternative_build():
+    model = build_vae("conv", latent_dim=8)
+    assert model.latent_dim == 8, f"{model.latent_dim} != 8"
+    assert model.hidden_dim == 256, f"{model.hidden_dim} != 256"
+
+
+@pytest.mark.parametrize("arch, hidden, latent", [
+    ("mlp", 200, 8),
+    ("conv", 128, 8)])
+def test_vae_alternatives_shape_actual(arch: str, hidden: int, latent: int):
+    model = build_vae(arch, hidden, latent)
+    x = torch.rand(3, 1, 28, 28)
+    logits, mu, logvar = model(x)
+    nelbo_val = nelbo(logits, x, mu, logvar)["nelbo"]
+
+    assert logits.shape == (3, 1, 28, 28), f"{logits.shape} is not (3,1,28,28)"
+    assert mu.shape == (3, latent), f"{mu.shape} is not (3,{latent})"
+    assert logvar.shape == (3, latent), f"{logvar.shape} is not (3,{latent})"
+    assert nelbo_val.shape == (3,), f"{nelbo_val.shape} is not (3,)"
+
+
 @pytest.mark.parametrize("arch, expected", [
     ("mlp", (784 * 400 + 400) + (400 * 20 + 20) * 2 + (20 * 400 + 400) + (400 * 784 + 784)),
     ("conv", (1 * 32 * 4 * 4 + 32) + (32 * 64 * 4 * 4 + 64) + (64 * 7 * 7 * 256 + 256) + (256 * 20 + 20) * 2 + (
             20 * 256 + 256) + (256 * 64 * 7 * 7 + 64 * 7 * 7) + (64 * 32 * 4 * 4 + 32) + (32 * 1 * 4 * 4 + 1))])
 def test_vae_param_count(arch, expected: int):
     model = build_vae(arch)
+    out = sum(p.numel() for p in model.parameters())
+
+    assert out == expected, f"{out} != {expected}"
+
+
+@pytest.mark.parametrize("arch, hidden, latent, expected", [
+    ("mlp", 200, 8, 319600),
+    ("conv", 128, 8, 875985)])
+def test_vae_alternatives_param_count(arch: str, hidden: int, latent: int, expected: int):
+    model = build_vae(arch, hidden, latent)
     out = sum(p.numel() for p in model.parameters())
 
     assert out == expected, f"{out} != {expected}"
@@ -238,6 +278,18 @@ def test_generator_controls_sampling(arch: str):
 @pytest.mark.parametrize("arch", ["mlp", "conv"])
 def test_sample_size(arch: str):
     model = build_vae(arch)
+
+    out = model.sample(7)
+    expected = (7, 1, 28, 28)
+
+    assert out.shape == expected, f"out shape {out.shape} != {expected}"
+
+
+@pytest.mark.parametrize("arch, hidden, latent", [
+    ("mlp", 200, 8),
+    ("conv", 128, 8)])
+def test_alternatives_sample_size(arch: str, hidden: int, latent: int):
+    model = build_vae(arch, hidden, latent)
 
     out = model.sample(7)
     expected = (7, 1, 28, 28)

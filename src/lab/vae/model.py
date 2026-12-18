@@ -21,8 +21,9 @@ CONV_HIDDEN_DIM = 256
 class BaseVAE(nn.Module):
     """Shared VAE logic. Subclasses implement encode and decode."""
 
-    def __init__(self, latent_dim: int):
+    def __init__(self, hidden_dim: int, latent_dim: int):
         super().__init__()
+        self.hidden_dim = hidden_dim
         self.latent_dim = latent_dim
 
     def encode(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -61,12 +62,11 @@ class BaseVAE(nn.Module):
 class MLPVAE(BaseVAE):
     """MLP VAE with a Bernoulli decoder (outputs logits) and a diagonal Gaussian encoder."""
 
-    def __init__(self, image_shape: tuple[int, ...] = IMAGE_SHAPE,
+    def __init__(self, *, image_shape: tuple[int, ...] = IMAGE_SHAPE,
                  hidden_dim: int = HIDDEN_DIM, latent_dim: int = LATENT_DIM):
-        super().__init__(latent_dim)
+        super().__init__(hidden_dim, latent_dim)
 
         self.image_shape = image_shape
-        self.hidden_dim = hidden_dim
         image_dim = math.prod(image_shape)
 
         self.enc_body = nn.Sequential(
@@ -100,9 +100,8 @@ class ConvVAE(BaseVAE):
     Only for 28x28 single-channel images: the 64 * 7 * 7 size is fixed by the strides.
     """
 
-    def __init__(self, hidden_dim: int = CONV_HIDDEN_DIM, latent_dim: int = LATENT_DIM):
-        super().__init__(latent_dim)
-        self.hidden_dim = hidden_dim
+    def __init__(self, *, hidden_dim: int = CONV_HIDDEN_DIM, latent_dim: int = LATENT_DIM):
+        super().__init__(hidden_dim, latent_dim)
 
         self.enc_body = nn.Sequential(
             nn.Conv2d(1, 32, kernel_size=4, stride=2, padding=1), nn.ReLU(),  # (B, 32, 14, 14)
@@ -132,20 +131,26 @@ class ConvVAE(BaseVAE):
         return self.decoder(z)
 
 
-ARCHITECTURES: dict[str, Callable[[], BaseVAE]] = {"mlp": MLPVAE, "conv": ConvVAE}
+ARCHITECTURES: dict[str, Callable[..., BaseVAE]] = {"mlp": MLPVAE, "conv": ConvVAE}
 
 
-def build_vae(arch: str) -> BaseVAE:
-    """Fresh, untrained VAE of the given architecture with default sizes."""
+def build_vae(arch: str, hidden_dim: int | None = None, latent_dim: int | None = None) -> BaseVAE:
+    """Fresh, untrained VAE of the given architecture. Sizes left as None use the class defaults."""
     if arch not in ARCHITECTURES:
         raise KeyError(f"unknown arch {arch!r}, expected one of {list(ARCHITECTURES)}")
 
-    return ARCHITECTURES[arch]()
+    kwargs = {}
+    if hidden_dim is not None:
+        kwargs["hidden_dim"] = hidden_dim
+    if latent_dim is not None:
+        kwargs["latent_dim"] = latent_dim
+
+    return ARCHITECTURES[arch](**kwargs)
 
 
-def load_vae(path, arch: str, device: str = "cuda") -> BaseVAE:
+def load_vae(path, arch: str, device: str = "cuda", hidden_dim: int | None = None, latent_dim: int | None = None) -> BaseVAE:
     """Loads a trained VAE in eval mode with all gradients disabled (frozen)."""
-    model = build_vae(arch)
+    model = build_vae(arch, hidden_dim, latent_dim)
     model.load_state_dict(torch.load(path, map_location=device))
     model.to(device).eval()
     for p in model.parameters():
